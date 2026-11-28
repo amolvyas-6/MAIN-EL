@@ -1,0 +1,483 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+
+\begin{document}
+
+\title{Distance-Guided Ray Marching and Sparse Isosurface Extraction in NeRF2Mesh-GPU}
+
+\author{\IEEEauthorblockN{Amol Vyas, Akshat Gupta, Akshat Arya, and Dr. Sandhya S}
+\IEEEauthorblockA{\textit{RV College of Engineering}\\
+Bengaluru, India\\
+\href{mailto:sandhya.sampangi@rvce.edu.in}{sandhya.sampangi@rvce.edu.in}}}
+
+\maketitle
+
+\begin{abstract}
+We present NeRF2Mesh-GPU, an extension of Instant-NGP that uses its occupancy
+representation to reduce empty-space traversal during neural radiance field
+rendering and to avoid sampling empty tiles during mesh extraction. The
+renderer caches an exact Euclidean distance transform of the occupancy grid
+and makes conservative jumps on a fixed sampling lattice. It matched
+fixed-lattice voxel stepping pixel for pixel across the tested views. Against
+a no-skipping control, it reduced empty-space advances in all tested
+configurations, while frame time improved in two configurations and increased
+in one. The sparse marching-cubes extractor uses occupancy culling and prefix
+sums to allocate indexed geometry. On the Fox scene at a grid resolution of
+512 samples per axis, it reduced median extraction time by 21.3 percent and
+sampled peak GPU memory by 54.1 percent, with equal triangle counts and zero
+sampled Chamfer distance. A local photo-to-mesh service integrates camera pose
+estimation, training, mesh export, and browser visualization. For one
+four-job capture batch, shortest-job-first scheduling reduced mean turnaround
+by 5.9 percent and increased batch makespan.
+\end{abstract}
+
+\begin{IEEEkeywords}
+neural radiance fields, Instant-NGP, Euclidean distance transform, ray
+marching, marching cubes, GPU computing, job scheduling
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+A neural radiance field (NeRF) predicts volume density and view-dependent
+radiance for rendering images from new viewpoints \cite{nerf}. Instant-NGP
+uses a multiresolution hash encoding with a compact neural network and a
+cascaded occupancy grid to accelerate neural field evaluation and rendering
+\cite{instantngp}. Its renderer already skips empty voxels, but a ray crossing
+a long empty region may still make repeated occupancy queries. Its dense
+marching-cubes (MC) mesh extractor evaluates the network on an entire sampling
+lattice and allocates workspaces that grow with lattice volume.
+
+We use the occupancy information already maintained during training in two
+ways. First, a cached Euclidean distance transform (EDT) provides clearance
+for empty-space jumps in both the fused and unfused renderers. Second, a
+conservative test against the extraction mask identifies tiles that require
+density evaluation. Exclusive scans then assign output locations for the
+surviving tiles, vertices, and triangle indices. We integrate both paths into
+NeRF2Mesh Studio, a single-GPU service that accepts overlapping photographs and
+serves a downloadable mesh alongside NeRF previews. The original renderer
+and dense extractor remain available for comparison.
+
+\section{Related Work}
+
+NGP-RT uses a precomputed occupancy distance grid to accelerate traversal
+alongside changes to the underlying radiance-field representation
+\cite{ngprt}. We retain the Instant-NGP network and use the separable
+squared-distance transform of Felzenszwalb and Huttenlocher \cite{edt}. We
+also evaluate a three-dimensional adaptation of Rong and Tan's jump flooding
+algorithm (JFA) \cite{jfa}.
+
+Lorensen and Cline's MC algorithm triangulates an isosurface from the
+threshold signs at each cell's corners \cite{mc}. Dyken \emph{et al.}
+formulate GPU isosurface extraction as stream compaction and expansion using
+HistoPyramids \cite{histopyramid}. We use exclusive scans and the NeRF
+extraction mask to restrict candidate tiles before querying the network.
+Tang \emph{et al.} study textured mesh recovery from NeRF using adaptive
+surface refinement \cite{tang}. Our extraction experiment measures agreement
+with Instant-NGP's dense isosurface at matched settings.
+
+\section{Methods}
+
+\subsection{Euclidean Distance Transform}
+
+The renderer stores occupancy in Morton-ordered, packed bitfields. Each
+cascade has \(128^3\) voxels. The initialization kernel unpacks each active
+cascade into row-major order and assigns a cost of zero to occupied seeds
+and an infinite cost to other voxels. For a line of squared costs \(f\), the
+one-dimensional transform is
+\begin{equation}
+    g(x) = \min_q \left[f(q) + (x-q)^2\right].
+    \label{eq:edt}
+\end{equation}
+One CUDA thread handles each voxel line and builds the lower envelope of these
+parabolas using shared memory for candidate sites and integer crossover
+indices. Three passes along the coordinate axes produce the exact squared
+distances. A final per-voxel kernel takes the square root. Empty cascades
+retain infinite distances. The renderer caches the field per device and
+rebuilds it on the first distance-guided render after the occupancy
+generation changes.
+
+JFA uses one thread per voxel and stores the index of a candidate seed.
+At each stride, a thread checks the previous pass's seed candidates at the
+valid positions of the strided \(3\times3\times3\) neighborhood. The stride
+halves after each pass. For a cascade with \(N\) voxels per axis, the
+separable transform does \(O(N^3)\) work and jump flooding does
+\(O(N^3\log N)\) work. A missed nearest seed overestimates clearance, so
+only the exact field is used for traversal.
+
+\subsection{Distance-Guided Ray Marching}
+
+The marcher first tests the usual occupancy bitfield. In an empty voxel, it
+can select a coarser empty voxel, as in the original marcher. For cascade
+\(m\), let \(s_m=2^m/128\) be its voxel width in scene coordinates and let
+\(D_m(q)\) be the EDT at query voxel \(q\), in voxel units. A conservative
+clearance within that cascade is
+\begin{equation}
+    b_m(q) = s_m \max\!\bigl(0, D_m(q)-\sqrt{3}\bigr).
+    \label{eq:clearance}
+\end{equation}
+The query point and any point in an occupied voxel can each lie up to half
+a voxel diagonal from their respective centers. The triangle inequality
+therefore gives the two half-diagonal margins in \eqref{eq:clearance}.
+The implementation clips the bound at lookup-cascade boundaries, where
+the occupancy test can change, and applies a small floating-point margin.
+
+The renderer anchors its stepping lattice at the start of an empty
+segment and advances by integer sample indices in stepping space. It
+accepts a distance-guided jump when a lattice point reaches the usual
+next voxel boundary and lies strictly inside the safe interval. Otherwise
+it uses fixed-lattice voxel stepping. Both rendering paths share the
+helper. An optional counter records how often a ray advances through
+empty space.
+
+\subsection{Occupancy-Guided Marching Cubes}
+
+The dense path evaluates a regular grid of samples and applies the
+Instant-NGP density mask, which forces samples in masked voxels below
+the supported iso levels. The sparse path partitions cells into tiles of
+\(8^3\) or \(16^3\), with a
+\((B+1)^3\) sample lattice for a \(B^3\)-cell tile to include the upper
+faces. One thread per tile checks a conservative occupancy footprint
+over the cascades that the density mask can query. If every voxel in
+that footprint fails the mask threshold, the tile can be discarded
+before network inference. A scan compacts the candidate tiles, and the
+density network evaluates their sample positions in batches using the
+same mask as the dense path.
+
+One CUDA block per candidate tile reduces two flags indicating whether any
+sample is above the iso value and whether any is at or below it. A second
+compaction keeps tiles with both signs. A thread per cell then looks up its
+case in a constant-memory table, and a separate kernel identifies edge
+crossings. Exclusive scans of triangle-index counts and crossing counts
+allocate disjoint output regions. Parallel kernels interpolate edge
+vertices and emit indices that share vertices within each tile. The sparse
+path batches vertex color evaluation and allocates mesh editing buffers
+on demand. The binary glTF (GLB) writer welds coincident vertices by exact
+position and rebuilds area-weighted normals for export \cite{gltf}.
+
+\subsection{Photo-to-Mesh Service}
+
+Fig.~\ref{fig:workflow} shows the service. FastAPI saves normalized
+photographs and job metadata to disk. A single non-preemptive worker uses
+PyCOLMAP for feature extraction, exhaustive matching, and incremental
+structure from motion \cite{colmap}. It trains an Instant-NGP scene
+headlessly and starts a separate process to export the sparse mesh and
+render preview images. The current exporter interpolates camera poses
+between nearby captures. A Next.js and Three.js interface displays job
+status, a shaded and wireframe mesh, NeRF previews, and a GLB download.
+
+\begin{figure}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{c}
+\fbox{\strut Photo upload and FastAPI queue}\\[-1pt]
+\(\downarrow\)\\[-1pt]
+\fbox{\strut PyCOLMAP poses \(\rightarrow\) Instant-NGP training}\\[-1pt]
+\(\downarrow\)\\[-1pt]
+\fbox{\begin{tabular}{c}
+Sparse MC produces a GLB mesh\\
+EDT-guided traversal renders NeRF previews
+\end{tabular}}\\[-1pt]
+\(\downarrow\)\\[-1pt]
+\fbox{\strut Browser viewer and downloads}
+\end{tabular}
+\caption{Capture-to-mesh workflow. One worker takes a job through pose
+recovery, training, and artifact export before dispatching the next.}
+\label{fig:workflow}
+\end{figure}
+
+The worker supports first-in, first-out (FIFO) and shortest-job-first
+(SJF) dispatch for waiting jobs. Given \(n\) images, \(P\) pixels after
+normalization, \(S\) training steps, and \(R\) samples per mesh-grid axis,
+SJF ranks jobs by the heuristic
+\begin{equation}
+    W = P/10^6 + n(n-1)/2 + S/100 + (R/128)^3.
+    \label{eq:priority}
+\end{equation}
+The terms proxy feature extraction, pair matching, training, and mesh
+extraction work. Submission order breaks ties. NVIDIA Management Library
+(NVML) telemetry reports device-wide utilization, memory use, and power
+when supported.
+
+\section{Experimental Protocol}
+
+Measurements were recorded on an NVIDIA GeForce RTX 3070 Ti Laptop GPU
+with 8\,GiB of video memory. The Studio verification environment used
+Arch Linux and a headless CUDA 13.5 build. EDT, rendering, and extraction
+times use CUDA events. We report the median and observed minimum and
+maximum of ten timed runs after three warm-up runs. Mesh peak memory is
+the maximum device-wide NVML reading sampled at 10\,ms intervals.
+
+For the EDT, eight fixtures cover empty, full, singleton, and random grids
+and an analytic single-seed case at occupancy-grid resolution. The exact
+result must agree element by element with a brute-force CPU or analytic
+reference. The recorded timings apply to single-cascade arrays, with input
+and output host-device copies outside the timed region.
+
+Rendering uses a shared saved snapshot per scene and \(800\times600\)
+images. The timed comparison alternates distance-guided traversal with a
+no-skipping control that checks occupancy at every sample position and
+still gates network evaluation with the occupancy bitfield. The benchmark
+times one fixed view with counters disabled and the EDT cached. Image
+agreement is also checked against fixed-lattice voxel stepping over four
+views per configuration. Fox uses training views and Spheres uses held-out
+synthetic views. We report peak signal-to-noise ratio (PSNR), structural
+similarity (SSIM) \cite{ssim}, and maximum per-channel error where relevant.
+
+Dense and sparse extraction use the same Fox snapshot, bounds, and iso
+value of 2.5, with an \(8^3\)-cell tile in the sparse path. We check equal
+triangle counts and finite coordinates before paired timing. The geometry
+test samples 100{,}000 area-weighted points on the dense mesh and reuses
+barycentric coordinates on the corresponding sparse triangles. It averages
+the two directional means of nearest-neighbor Euclidean distances to
+obtain a symmetric Chamfer distance in scene units. The extraction
+timings include density evaluation, geometry generation, normals, and
+vertex colors. GLB serialization is outside that measurement.
+
+For the queue experiment, the same four resized Fox photo subsets are
+submitted while dispatch is paused. Both policies use 250 training steps
+and a \(128^3\) mesh grid per job. Turnaround starts at batch release
+after upload and includes queueing, pose recovery, training, and export.
+Makespan is the last completion time relative to release. GPU utilization
+is sampled once per second, including during CPU stages.
+
+\section{Results}
+
+\subsection{Distance Transform and Ray Traversal}
+
+The exact EDT matched the reference on all eight fixtures. On the
+\(128^3\) single-seed fixture it took 0.819\,ms
+\mbox{(0.819--0.820\,ms)}, versus 2.246\,ms
+\mbox{(2.244--2.249\,ms)} for JFA. JFA agreed exactly on this
+fixture. On a random \(24^3\) grid, it overestimated 13 voxels, with a
+maximum error of 0.764 voxel.
+
+Table~\ref{tab:render} shows the no-skipping ablation recorded on external
+power. Distance-guided traversal reduced median empty advances per pixel
+ray by 94.9\% on unfused Fox, for a 13.6\% lower median frame time. Fused
+Spheres improved by 7.8\% and fused Fox took 4.6\% longer.
+
+\begin{table}[t]
+\caption{Rendering with No Skipping and with the Exact EDT.
+Times Are Median [Min--Max] in ms per Frame.
+Advances Are Median per Pixel Ray across Views.}
+\label{tab:render}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Scene and path & No skip (ms) & EDT (ms) & Advances\\
+\midrule
+Fox, fused   & 37.05 & 38.76 & \(670.86 \to 33.89\)\\
+             & [36.84--37.32] & [38.53--39.02] & \\
+Fox, unfused & 68.72 & 59.40 & \(672.06 \to 34.42\)\\
+             & [68.28--69.94] & [59.26--60.44] & \\
+Spheres, fused & 52.12 & 48.03 & \(121.04 \to 26.68\)\\
+               & [49.62--54.55] & [47.44--51.80] & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Distance-guided images had a maximum RGBA error of zero against
+fixed-lattice voxel stepping for every tested view. Against the
+sample-by-sample control, median RGB PSNR exceeded 88\,dB in all three
+configurations. The largest normalized RGBA difference reached 0.0651
+on Fox. On Spheres, both timed modes gave a median held-out PSNR of
+19.00\,dB and SSIM of 0.6608.
+
+An earlier paired run timed the original Instant-NGP voxel skipper
+directly. Median frame time changed from 36.37 to 37.27\,ms on fused
+Fox, from 56.97 to 55.99\,ms on unfused Fox, and from 41.25 to
+41.48\,ms on fused Spheres. This run also showed fewer empty advances
+with the EDT in each configuration. The original skipper repeatedly
+converts to stepping space and differs numerically from the
+fixed-lattice renderer. For example, its median image agreement with
+distance-guided rendering was 74.84\,dB on fused Fox.
+
+\subsection{Dense and Sparse Isosurface Extraction}
+
+Table~\ref{tab:mesh} shows the Fox extraction measurements. Dense and
+sparse produced 5{,}436{,}283 triangles at \(256^3\) and
+35{,}271{,}616 at \(512^3\), with zero sampled Chamfer distance in
+both pairs. At \(512^3\), sparse extraction reduced median GPU time
+by 21.3\% and sampled peak GPU memory by 54.1\%. Sparse extraction
+completed at \(768^3\), where dense extraction ran out of memory and
+paired agreement was unavailable. Both paths ran out of GPU memory at
+\(1024^3\).
+
+\begin{table}[t]
+\caption{Fox Mesh Extraction. Time Is Median [Min--Max] in ms.
+Peak Memory Is Device-Wide NVML Usage in MiB.}
+\label{tab:mesh}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{GPU time (ms)} & \multicolumn{2}{c}{Peak (MiB)}\\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Grid & Dense & Sparse & Dense & Sparse\\
+\midrule
+\(256^3\) & 58.16 & 57.69 & 1602 & 1200\\
+         & [57.17--59.84] & [56.23--58.56] & &\\
+\(512^3\) & 307.42 & 242.06 & 5554 & 2548\\
+         & [306.61--309.23] & [241.55--244.47] & &\\
+\(768^3\) & OOM & 594.92 & --- & 5756\\
+         & & [579.53--614.88] & &\\
+\(1024^3\) & OOM & OOM & --- & ---\\
+\bottomrule
+\end{tabular}
+\par\smallskip
+\scriptsize OOM indicates a GPU allocation failure.
+\end{table}
+
+\subsection{Capture and Scheduling}
+
+In the archived end-to-end smoke test, COLMAP registered all 24
+uploaded Fox photographs. The service exported a 449{,}844-triangle
+GLB at \(128^3\) and six NeRF preview frames. The project verification
+log records that Firefox loaded the Three.js mesh viewer and its
+wireframe and preview controls.
+
+Table~\ref{tab:scheduling} shows the current queue experiment. All four
+jobs completed under both policies. SJF lowered mean turnaround from
+71.61 to 67.41\,s, a 5.9\% reduction. The 24-photo job, which ran first in
+FIFO and last in SJF, took 33.50\,s and 114.35\,s to finish from release,
+respectively. Makespan increased by 3.19\,s and mean sampled GPU
+utilization fell by 1.72 percentage points.
+
+\begin{table}[t]
+\caption{Queue Results for the Same Four Capture Jobs.
+Dispatch Order Is Shown by Photo Count.}
+\label{tab:scheduling}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+ & & Mean & & Mean GPU\\
+Policy & Dispatch order & turnaround (s) & Makespan (s) & util. (\%)\\
+\midrule
+FIFO & \(24,16,12,20\) & 71.61 & 111.16 & 33.12\\
+SJF  & \(12,16,20,24\) & 67.41 & 114.35 & 31.39\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion and Limitations}
+
+The traversal count measures empty-space loop iterations, while frame
+time also includes occupancy and distance queries, bound evaluation,
+network inference, and compositing. The extra work per jump can offset
+the savings from skipping, as seen in fused Fox. The cached-field timings
+exclude rebuilds, so they describe steady-state rendering of a trained
+scene. Nsight kernel occupancy, memory throughput, and achieved bandwidth
+were not measured.
+
+The geometry evaluation establishes agreement with a dense extraction
+of the same learned field on Fox at the two paired resolutions. Accuracy
+against a reference surface and topology equivalence were not measured.
+Retained density samples and mesh output still require memory as
+resolution increases, and exact-position welding and serialization add
+host-side work outside the reported extraction time.
+
+The scheduling comparison covers one batch per policy on one device.
+The four inputs share a source capture, and timing varies with the
+reconstruction and system load. Shorter mean turnaround in this batch
+coincided with longer waits for the largest job and a longer makespan.
+Other arrival patterns and repeated batches were not measured.
+
+\section{Conclusion}
+
+A cached exact distance field reduced empty-space traversal and
+preserved the fixed-lattice voxel renderer's output on the tested
+views. The measured frame-time benefit depended on the renderer and
+scene. Occupancy-guided extraction achieved its largest paired
+time and memory reductions on the \(512^3\) Fox grid, and extended
+successful extraction to \(768^3\) on the test GPU. The capture service
+demonstrated a workflow from overlapping photographs to a viewable GLB,
+with a queue experiment that quantified the turnaround trade-off of SJF
+for the observed batch.
+
+\section*{Reproducibility}
+
+The project repository \cite{repo} provides commands in
+\path{docs/DEMO.md}. The EDT, no-skipping ablation, mesh, and
+scheduling CSVs are in \path{results/} at revision
+\href{https://github.com/amolvyas-6/MAIN-EL/tree/518e5daa9c3b70fd0c3e8543cd71a5aa6261b87f/results}{\texttt{518e5da}}.
+The original-renderer CSVs and \path{service_smoke.csv} are archived at
+revision
+\href{https://github.com/amolvyas-6/MAIN-EL/tree/797c94fa4155f2f3de9b61e17dfc95b37a22db4e/results}{\texttt{797c94f}}.
+
+\begin{thebibliography}{00}
+
+\bibitem{nerf}
+B. Mildenhall, P. P. Srinivasan, M. Tancik, J. T. Barron, R. Ramamoorthi,
+and R. Ng, ``NeRF: Representing scenes as neural radiance fields for view
+synthesis,'' in \emph{Proc. ECCV}, 2020, pp. 405--421,
+doi: \href{https://doi.org/10.1007/978-3-030-58452-8_24}{10.1007/978-3-030-58452-8\_24}.
+
+\bibitem{instantngp}
+T. M\"uller, A. Evans, C. Schied, and A. Keller, ``Instant neural graphics
+primitives with a multiresolution hash encoding,'' \emph{ACM Trans.
+Graph.}, vol. 41, no. 4, Art. no. 102, 2022,
+doi: \href{https://doi.org/10.1145/3528223.3530127}{10.1145/3528223.3530127}.
+
+\bibitem{ngprt}
+Y. Hu, X. Guo, Y. Xiao, J. Huang, and Y.-J. Liu, ``NGP-RT: Fusing
+multi-level hash features with lightweight attention for real-time novel
+view synthesis,'' in \emph{Proc. ECCV}, 2024, pp. 148--165,
+doi: \href{https://doi.org/10.1007/978-3-031-72670-5_9}{10.1007/978-3-031-72670-5\_9}.
+
+\bibitem{edt}
+P. F. Felzenszwalb and D. P. Huttenlocher, ``Distance transforms of sampled
+functions,'' \emph{Theory Comput.}, vol. 8, pp. 415--428, 2012,
+doi: \href{https://doi.org/10.4086/toc.2012.v008a019}{10.4086/toc.2012.v008a019}.
+
+\bibitem{jfa}
+G. Rong and T.-S. Tan, ``Jump flooding in GPU with applications to Voronoi
+diagram and distance transform,'' in \emph{Proc. ACM I3D}, 2006,
+pp. 109--116, doi: \href{https://doi.org/10.1145/1111411.1111431}{10.1145/1111411.1111431}.
+
+\bibitem{mc}
+W. E. Lorensen and H. E. Cline, ``Marching cubes: A high resolution 3D
+surface construction algorithm,'' in \emph{Proc. ACM SIGGRAPH}, 1987,
+pp. 163--169, doi: \href{https://doi.org/10.1145/37402.37422}{10.1145/37402.37422}.
+
+\bibitem{histopyramid}
+C. Dyken, G. Ziegler, C. Theobalt, and H.-P. Seidel, ``High-speed marching
+cubes using HistoPyramids,'' \emph{Comput. Graph. Forum}, vol. 27, no. 8,
+pp. 2028--2039, 2008, doi: \href{https://doi.org/10.1111/j.1467-8659.2008.01182.x}{10.1111/j.1467-8659.2008.01182.x}.
+
+\bibitem{tang}
+J. Tang \emph{et al.}, ``Delicate textured mesh recovery from NeRF via
+adaptive surface refinement,'' in \emph{Proc. IEEE/CVF ICCV}, 2023.
+[Online]. \href{https://openaccess.thecvf.com/content/ICCV2023/papers/Tang_Delicate_Textured_Mesh_Recovery_from_NeRF_via_Adaptive_Surface_Refinement_ICCV_2023_paper.pdf}{CVF Open Access}.
+
+\bibitem{gltf}
+The Khronos Group, ``glTF 2.0 specification.'' [Online]. Available:
+\href{https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html}{Khronos glTF Registry}.
+
+\bibitem{colmap}
+J. L. Sch\"onberger and J.-M. Frahm, ``Structure-from-motion revisited,''
+in \emph{Proc. IEEE CVPR}, 2016, pp. 4104--4113,
+doi: \href{https://doi.org/10.1109/CVPR.2016.445}{10.1109/CVPR.2016.445}.
+
+\bibitem{ssim}
+Z. Wang, A. C. Bovik, H. R. Sheikh, and E. P. Simoncelli, ``Image quality
+assessment: From error visibility to structural similarity,''
+\emph{IEEE Trans. Image Process.}, vol. 13, no. 4, pp. 600--612, 2004,
+doi: \href{https://doi.org/10.1109/TIP.2003.819861}{10.1109/TIP.2003.819861}.
+
+\bibitem{repo}
+NeRF2Mesh-GPU Project Team, ``NeRF2Mesh-GPU implementation and benchmark data.''
+[Online]. Available: \url{https://github.com/amolvyas-6/MAIN-EL}.
+
+\end{thebibliography}
+
+\end{document}
